@@ -1,0 +1,26 @@
+# 本地凭据(绝不入库)
+.jenkins_token
+.mc_pwd.json
+.kcs_config.json
+
+# 运行数据与状态
+.jobs_cache.json
+.kcs_schedule.json
+.mc_dc_cache.json
+.mc_history.json
+.mc_prefs.json
+.sched.json
+.svc_map.json
+.svc_map.json.bak*
+.task_history.json
+.server.log
+logs/
+patches/
+*.zip
+
+# 系统与依赖
+.DS_Store
+__pycache__/
+*.pyc
+mc/node_modules/
+mc/*.png
