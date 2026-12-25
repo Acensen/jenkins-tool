@@ -2261,8 +2261,14 @@ def _svc_do_restart_body(mt, cloud, manual=False):
                 s = next((x for x in now if x.get("id") == pending[svc]), None)
                 if s and s.get("status") == 2:
                     pending.pop(svc)
-                    _mc_upd(mt, msg=f"✅ 服务已恢复运行: {svc}（{zone}）")
+                    if multi:
+                        # 多服务(全部重启): 逐条只记进度, 不弹桌面通知; 全部恢复后统一发一条汇总
+                        _mc_upd(mt, msg=f"· 服务已恢复运行: {svc}（{zone}，{len(jobs)-len(pending)}/{len(jobs)}）")
+                    else:
+                        _mc_upd(mt, msg=f"✅ 服务已恢复运行: {svc}（{zone}）")
             if not pending:
+                if multi:
+                    _mc_upd(mt, msg=f"✅ 全部服务重启完成: {len(jobs)} 个（{zone}）")
                 return
         _mc_upd(mt, msg=f"⚠️ 未能确认 {'、'.join(pending)} 恢复(超时 6 分钟), 请到容器平台面板查看")
 
@@ -6117,7 +6123,7 @@ function notifyToggle(){
   if(!('Notification' in window)){log('<span class="err">当前浏览器不支持桌面通知</span>');return;}
   Notification.requestPermission().then(p=>{
     if(p==='granted'){NOTIFY_ON=true;localStorage.setItem('wb_notify','on');notifyBtnLabel();
-      notify('🔔 桌面通知已开启','只通知最终结果：勾了自动重启就等重启完成，勾了升级MC就等升级完成，只跑流水线就通知构建完成');}
+      notify('🔔 桌面通知已开启','只通知最终结果：勾了自动重启就等重启完成（全部服务重启时等所有服务恢复才通知一次），勾了升级MC就等升级完成，只跑流水线就通知构建完成');}
     else log('<span class="err">通知权限被拒绝，请在浏览器地址栏的网站设置里允许通知</span>');
   });
 }
@@ -6772,7 +6778,9 @@ function mcNotifyCheck(tasks){
     news.forEach(l=>{
       const txt=l.replace(/^\d{2}:\d{2}:\d{2} · /,'');
       // 「已下发重启」不通知: 勾了自动重启时用户只关心最终是否重启成功
-      if(l.includes('服务已恢复运行'))notify('✅ 服务重启完成',`${t.cloud} · ${txt}`);
+      // 多服务(全部重启)逐条恢复只记进度, 等「全部服务重启完成」统一弹一条通知
+      if(l.includes('全部服务重启完成'))notify('✅ 全部服务重启完成',`${t.cloud} · ${txt}`);
+      else if(l.includes('✅ 服务已恢复运行'))notify('✅ 服务重启完成',`${t.cloud} · ${txt}`);
       else if(l.includes('自动重启服务失败')||l.includes('未能确认'))notify('⚠️ 自动重启服务未成功',`${t.cloud} · ${txt.slice(0,100)}`);
     });
     if(prev.state===t.state)return;
