@@ -1565,55 +1565,60 @@ _KCS_NS = {}   # (pid, zid) -> namespace 切换缓存
 def kcs_zone_clusters(pid):
     """所有 zone + 其下集群: [{zid,name,clusters:[{id,name}]}]; 只列有集群的。
     manager 是平台管理分区(非业务环境), 测试/生产的下拉里都不展示。"""
-    zs = _kcs_call(pid, "GET", "zone/list").get("data") or []
-    out = []
-    for z in zs:
-        if str(z.get("name") or "").strip().lower() == "manager":
-            continue
-        zid = z.get("id")
-        try:
-            kcs_switch_zone(pid, zid)
-        except Exception:
-            pass
-        cl = (_kcs_call(pid, "GET", "cluster/list", {"zid": zid}).get("data") or {}).get("cluster") or []
-        if cl:
-            out.append({"zid": zid, "name": z.get("name"), "region": z.get("region"),
-                        "clusters": [{"id": c.get("id"), "name": c.get("name")} for c in cl]})
-    return out
+    with _KCS_LOCK:   # 遍历各区域要反复 switch, 整段串行化避免与并发查询互相切乱会话
+        zs = _kcs_call(pid, "GET", "zone/list").get("data") or []
+        out = []
+        for z in zs:
+            if str(z.get("name") or "").strip().lower() == "manager":
+                continue
+            zid = z.get("id")
+            try:
+                kcs_switch_zone(pid, zid)
+            except Exception:
+                pass
+            cl = (_kcs_call(pid, "GET", "cluster/list", {"zid": zid}).get("data") or {}).get("cluster") or []
+            if cl:
+                out.append({"zid": zid, "name": z.get("name"), "region": z.get("region"),
+                            "clusters": [{"id": c.get("id"), "name": c.get("name")} for c in cl]})
+        return out
 
 
 def kcs_services(pid, zid):
     """某 zone 的全部服务(接口单页上限10条, 自动翻页), 附带运行状态。
-    先把会话切到该区域, 否则接口返回空列表。"""
-    kcs_switch_zone(pid, zid)
-    out, page = [], 1
-    while True:
-        d = _kcs_call(pid, "GET", "service/list", {"zid": zid, "page": page, "pagesize": 10})
-        if d.get("errcode") != 0:
-            raise RuntimeError(d.get("description_cn") or d.get("description") or "查询服务列表失败")
-        data = d.get("data") or {}
-        lst = data.get("service") or []
-        out.extend(lst)
-        if not lst or len(out) >= (data.get("total") or 0):
-            break
-        page += 1
-        if page > 30:
-            break
-    r = []
-    for s in out:
-        try:
-            imgs = json.loads(s.get("image_url") or "[]")
-        except Exception:
-            imgs = []
-        r.append({
-            "id": s.get("id"), "name": s.get("name"), "dname": s.get("dname"),
-            "cid": s.get("cid"), "cname": s.get("cname"),
-            "status": s.get("status"), "run": s.get("run_count"),
-            "desired": s.get("desired_count"), "reason": (s.get("reason") or "")[:120],
-            "image": "、".join(str(x) for x in imgs),
-            "lstime": s.get("lstime"), "ctime": s.get("ctime"),
-        })
-    return r
+    先把会话切到该区域, 否则接口返回空列表。
+    2026-12-28: 整个「切区域 + 分页查询」用 _KCS_LOCK 串行化 —— KCS 会话同一时刻只能绑定
+    一个区域, 自动重启的等待线程与页面手动查询并发时, 另一个请求的 namespace/switch
+    会插进来, 导致列表查回别的区域(如选着 sg-uat-two 却显示 shagang-uat-80 的服务)。"""
+    with _KCS_LOCK:
+        kcs_switch_zone(pid, zid)
+        out, page = [], 1
+        while True:
+            d = _kcs_call(pid, "GET", "service/list", {"zid": zid, "page": page, "pagesize": 10})
+            if d.get("errcode") != 0:
+                raise RuntimeError(d.get("description_cn") or d.get("description") or "查询服务列表失败")
+            data = d.get("data") or {}
+            lst = data.get("service") or []
+            out.extend(lst)
+            if not lst or len(out) >= (data.get("total") or 0):
+                break
+            page += 1
+            if page > 30:
+                break
+        r = []
+        for s in out:
+            try:
+                imgs = json.loads(s.get("image_url") or "[]")
+            except Exception:
+                imgs = []
+            r.append({
+                "id": s.get("id"), "name": s.get("name"), "dname": s.get("dname"),
+                "cid": s.get("cid"), "cname": s.get("cname"),
+                "status": s.get("status"), "run": s.get("run_count"),
+                "desired": s.get("desired_count"), "reason": (s.get("reason") or "")[:120],
+                "image": "、".join(str(x) for x in imgs),
+                "lstime": s.get("lstime"), "ctime": s.get("ctime"),
+            })
+        return r
 
 
 def kcs_restart(pid, zid, sid, strategy=1):
@@ -1751,8 +1756,8 @@ SVC_ENV_PID = {"prod": "prod"}
 _KCS_ZONE_CACHE = {}   # pid -> {"ts": float, "map": {区域名: zid}}
 
 
-def kcs_zone_id_by_name(pid, name):
-    """按区域名取 zid(zone/list 一次拿全, 缓存 10 分钟)"""
+def _kcs_zone_map(pid):
+    """zone/list 全量映射 {区域名: zid}，缓存 10 分钟；过期/空时刷新。"""
     c = _KCS_ZONE_CACHE.setdefault(pid, {"ts": 0.0, "map": {}})
     if time.time() - c["ts"] > 600 or not c["map"]:
         d = _kcs_call(pid, "GET", "zone/list")
@@ -1770,23 +1775,28 @@ def kcs_zone_id_by_name(pid, name):
                  errcode=d.get("errcode"),
                  desc=str(d.get("description_cn") or d.get("description") or "")[:200],
                  raw=json.dumps(d, ensure_ascii=False)[:500])
-    hit = c["map"].get(name)
+    return c["map"]
+
+
+def kcs_zone_id_by_name(pid, name):
+    """按区域名取 zid(zone/list 一次拿全, 缓存 10 分钟)"""
+    m = _kcs_zone_map(pid)
+    hit = m.get(name)
     if not hit:
+        c = _KCS_ZONE_CACHE.get(pid) or {}
         jlog("error", "KCS 未找到指定区域", pid=pid, want=name,
-             cached_at=(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(c["ts"])) if c["ts"] else "never"),
-             zones=list(c["map"].keys())[:30])
+             cached_at=(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(c.get("ts") or 0)) if c.get("ts") else "never"),
+             zones=list(m.keys())[:30])
     return hit
 
 
 def kcs_zone_name_by_id(pid, zid):
-    """按 zid 反查区域名(复用 kcs_zone_id_by_name 的缓存)。找不到返回空串。"""
+    """按 zid 反查区域名(复用 _kcs_zone_map 缓存)。找不到返回空串。"""
     try:
         zid = int(zid)
     except (TypeError, ValueError):
         return ""
-    m = kcs_zone_id_by_name(pid, "__probe__")   # 触发缓存刷新
-    c = _KCS_ZONE_CACHE.get(pid) or {}
-    for name, zid2 in (c.get("map") or {}).items():
+    for name, zid2 in _kcs_zone_map(pid).items():
         try:
             if int(zid2) == zid:
                 return name
@@ -7408,13 +7418,19 @@ function kcsFocusZone(pid,name){
   // 切到指定平台+区域并展开面板、滚动过去(MC升级完成后手动重启方便)
   if(!name)return;
   if(pid&&KCS_PID!==pid){KCSPEND=[pid,name];kcsPickPlat(pid);return;}   // 先切平台, kcsInit 加载完会接续聚焦
-  if(!KCSZONES.length){KCSPEND=[pid,name];return;}
+  if(!KCSZONES.length){
+    // 2026-12-28: 面板区域列表还没加载成功(如 KCS 刚才网络抖动/初始化失败)时, 以前只挂起 KCSPEND
+    // 不主动重试 → 面板一直停在旧状态, 要手动切; 现在挂起后立刻触发一次 kcsInit, 加载完自动聚焦
+    KCSPEND=[pid||KCS_PID,name];
+    if(!KCSINITBUSY)kcsInit();
+    return;
+  }
   const z=KCSZONES.find(x=>x.name===name);
-  if(!z)return;
+  if(!z){KCSPEND=null;return;}
   KCSPEND=null;
   if(KCSZID!==z.zid){KCSSEL.clear();KCSSVCS=[];}
   KCSZID=z.zid;
-  localStorage.setItem('kcs_zid',String(z.zid));
+  localStorage.setItem('kcs_zid_'+KCS_PID,String(z.zid));   // 与 kcsPick/kcsInit 用同一个键, 刷新后也保持该区域
   const sel=$('kcszonesel');
   if(sel)sel.value=String(z.zid);
   kcsLoadSvc();
@@ -7437,17 +7453,27 @@ function kcsTs(ts){ if(!ts)return '-'; const d=new Date(ts*1000);
   return d.getMonth()+1+'-'+String(d.getDate()).padStart(2,'0')+' '+String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0'); }
 async function kcsInit(){
   clearTimeout(KCSINITTIMER);
+  if(KCSINITBUSY)return;
+  KCSINITBUSY=true;
   const bar=$('kcsbar');
   try{
     KCS_PID=localStorage.getItem('kcs_pid')||null;
     const d=await api('/api/kcs/zones'+(KCS_PID?('?pid='+encodeURIComponent(KCS_PID)):''));
-    if(!d.ok||!d.zones.length){bar.innerHTML='<span class="dim">容器平台不可用: '+(d.error||'没有可用环境')+'</span>';return;}
+    if(!d.ok||!d.zones.length){
+      bar.innerHTML=`<span class="dim">容器平台不可用: ${esc(d.error||'没有可用环境')}</span>`+
+        `<button class="mini-btn" onclick="kcsInit()">↻ 重试</button>`;
+      KCSINITTIMER=setTimeout(kcsInit,20000);   // 失败也要继续重试, 不能停在不可用状态
+      return;
+    }
     KCSPLATS=d.plats||[];
     KCS_PID=(KCSPLATS.find(p=>p.id===d.pid)||KCSPLATS[0]||{}).id||null;
     if(KCS_PID)localStorage.setItem('kcs_pid',KCS_PID);
     KCSZONES=d.zones;
+    // 有待自动聚焦的区域(MC升级/重启完成)时优先用它, 不被本地记住的旧区域(如 uat80)覆盖
+    const pend=(KCSPEND&&KCSPEND[1])?KCSPEND:null;
     const saved=localStorage.getItem('kcs_zid_'+KCS_PID);
-    const cur=KCSZONES.find(z=>String(z.zid)===saved)||KCSZONES[0];
+    const pendZ=pend?KCSZONES.find(z=>z.name===pend[1]):null;
+    const cur=pendZ||KCSZONES.find(z=>String(z.zid)===saved)||KCSZONES[0];
     KCSZID=cur.zid;
     const isprod=KCS_PID&&/生产/.test((KCSPLATS.find(p=>p.id===KCS_PID)||{}).name||'');
     bar.innerHTML=`平台：<select onchange="kcsPickPlat(this.value)">${KCSPLATS.map(p=>
@@ -7460,15 +7486,17 @@ async function kcsInit(){
     kcsLoadSvc();
     if(KCSPEND){const n=KCSPEND;KCSPEND=null;kcsFocusZone(n[0],n[1]);}   // 面板加载前就有待切换的环境
   }catch(e){
-    bar.innerHTML=`平台：<span class="kcs-clu">容器平台暂时不可用: ${e}</span>`+
+    bar.innerHTML=`平台：<span class="kcs-clu">容器平台暂时不可用: ${esc(String(e))}</span>`+
       `<button class="mini-btn" onclick="kcsInit()">↻ 重试</button>`;
     $('kcs').innerHTML='<div class="empty">等待容器平台恢复…</div>';
     clearTimeout(KCSINITTIMER);
     KCSINITTIMER=setTimeout(kcsInit,20000);   // 20 秒后自动重试(平台瞬时抖动很常见)
+  }finally{
+    KCSINITBUSY=false;
   }
 }
 function kcsPickPlat(v){KCS_PID=v;localStorage.setItem('kcs_pid',v);KCSZONES=[];KCSSVCS=[];KCSSEL.clear();kcsInit();}
-let KCSINITTIMER=null;
+let KCSINITTIMER=null, KCSINITBUSY=false;
 function kcsRefresh(){ KCSZONES.length?kcsLoadSvc():kcsInit(); }   // 刷新: 已加载就刷新列表, 否则整个重来
 // ===== 容器平台登录信息维护 =====
 async function kcsPwdOpen(pid){
@@ -7512,16 +7540,18 @@ async function kcsPwdSave(){
 function kcsPick(v){KCSZID=parseInt(v,10);localStorage.setItem('kcs_zid_'+KCS_PID,v);KCSSEL.clear();kcsLoadSvc();}
 async function kcsLoadSvc(){
   if(!KCSZID||!KCS_PID)return;
+  const rpid=KCS_PID, rzid=KCSZID;   // 记录本次请求的区域: 返回时若用户/自动聚焦已切到别的区域, 丢弃过期结果
   const box=$('kcs');
   box.innerHTML='<div class="empty">查询服务列表中…</div>';
   try{
-    const d=await api('/api/kcs/services?pid='+encodeURIComponent(KCS_PID)+'&zid='+KCSZID);
-    if(!d.ok){box.innerHTML='<div class="empty">查询失败: '+(d.error||'')+'</div>';return;}
+    const d=await api('/api/kcs/services?pid='+encodeURIComponent(rpid)+'&zid='+rzid);
+    if(KCS_PID!==rpid||KCSZID!==rzid)return;   // 过期响应(如刚自动切到 sg-uat-two, 旧的 uat80 请求后到)直接忽略
+    if(!d.ok){box.innerHTML='<div class="empty">查询失败: '+esc(d.error||'')+'</div>';return;}
     if($('kcstup'))$('kcstup').textContent='· 更新于 '+new Date().toLocaleTimeString();
     kcsRender(d.services);
     kcsAutoPoll(d.services);
     kcsAutoScrollDone();
-  }catch(e){box.innerHTML='<div class="empty">查询失败: '+e+'</div>';}
+  }catch(e){if(KCS_PID!==rpid||KCSZID!==rzid)return;box.innerHTML='<div class="empty">查询失败: '+esc(String(e))+'</div>';}
 }
 function kcsSt(s){
   const m={2:['b-ok','运行中'],3:['b-run','重启中'],1:['b-wait','启动中'],5:['b-wait','已暂停'],
