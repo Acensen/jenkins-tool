@@ -3816,6 +3816,16 @@ def rerun_plan_for(t):
     不走顶层记录(它们的 MC 记录带 master 本就被排除), 更不回退到上方全局勾选环境。"""
     if t.get("batch_mid"):
         return batch_rerun_plan_for(t)
+    if t.get("rerun_plan"):
+        # 该任务本身就是重跑出来的: 它继承的重跑快照就是「当初的完整流程」, 优先以它为准。
+        # 不能只查 MC 记录 —— 若它还没走到 MC 就被取消(2026-12-28: 59 重跑被取消后再次重跑),
+        # 查不到记录会退化成空 plan, maybe_auto_mc 随即落到全局勾选环境(151), 与原环境不符。
+        plan = [dict(s) for s in t["rerun_plan"]]
+        jlog("mc", f"重跑环境还原: {t.get('id')} 沿用其重跑快照 → "
+                  + "、".join(f"{s.get('env_name') or s.get('env')}（{'、'.join(s.get('targets') or []) or '全部数据中心'}）"
+                              for s in plan),
+             tid=t.get("id"), envs=[s.get("env") for s in plan])
+        return plan
     with MC_LOCK:
         tops = [dict(m) for m in MC_TASKS.values()
                 if m.get("tid") == t["id"] and not m.get("master") and not m.get("batch")]
@@ -3928,6 +3938,12 @@ def maybe_auto_mc(t):
                                        f"（含服务重启, 不再看当前「自动重启」开关）")
         threading.Thread(target=_rerun_mc_run, args=(t, [dict(s) for s in plan]), daemon=True).start()
         return
+    if t.get("is_rerun"):
+        # 重跑任务但没有可还原的 MC 升级记录(原任务从未升级过/记录已清理): 只重新构建,
+        # 绝不回落到当前全局勾选环境自动升级 (2026-12-28: 59 重跑被取消后二次重跑, plan 丢失 → 误升 151)
+        _upd(t, msg="构建成功 · 重跑任务无可还原的 MC 升级记录, 仅重新构建; 如需升级请手动选择环境")
+        jlog("mc", "重跑任务无可还原的 MC 升级记录, 已跳过自动升级(不回落全局环境)", tid=t.get("id"))
+        return
     # 预约时勾了「打包后自动升级」: 本次构建用预约时快照的 auto_up_envs, 不受「自动升级MC」全局开关影响
     _force_envs = [e for e in (t.get("auto_up_envs") or []) if e in MC_ENVS]
     if not _force_envs and not auto_mc_on():
@@ -3994,7 +4010,7 @@ def maybe_auto_mc(t):
 
 
 def new_task(cloud, job, apps, meta, java=True, rerun_plan=None, batch_mid=None, auto_up_envs=None,
-             auto_up_at=None):
+             auto_up_at=None, is_rerun=False):
     """apps: 应用名列表。单个应用=独立构建; 多个=合并为一个构建, 出一个补丁包。
 
     meta/java 对应 Jenkins HAVEMETEDATA/HAVEJAVA: meta=False,java=True=仅代码;
@@ -4015,6 +4031,7 @@ def new_task(cloud, job, apps, meta, java=True, rerun_plan=None, batch_mid=None,
              "started_ms": None,
              "log_off": 0, "stages_seen": [], "stage_done": 0,
              "automc_done": False,
+             "is_rerun": bool(is_rerun),
              "rerun_plan": [dict(s) for s in (rerun_plan or [])],
              "batch_mid": batch_mid,
              "auto_up_envs": list(auto_up_envs or []),   # 预约「打包后自动升级」: 构建完用这份环境快照升级
@@ -8146,7 +8163,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"ok": True, "need_confirm": True, "plan": plan})
                 job = {"job": t["job"], "cnname": t["cloud"], "apps": apps}
                 nt = new_task(t["cloud"], job, apps, t.get("meta"), t.get("java", True),
-                              rerun_plan=plan)
+                              rerun_plan=plan, is_rerun=True)
                 # 旧任务若还有等待中的预约升级, 重跑后取消(防旧预约到点又把旧补丁升一遍)
                 sched_cancel_upgrade_for(t.get("id"), reason="已发起重跑, 旧预约自动取消")
                 return self._json({"ok": True, "count": 1, "id": nt["id"], "plan": plan})
@@ -8468,7 +8485,7 @@ class Handler(BaseHTTPRequestHandler):
                            f"构建成功后按原环境/数据中心回放", src=mt.get("id"), apps=apps,
                      meta=meta, java=java, plan=plan)
                 nt = new_task(mt.get("cloud") or mt.get("job") or "", job, apps, meta, java,
-                              rerun_plan=plan)
+                              rerun_plan=plan, is_rerun=True)
                 return self._json({"ok": True, "id": nt["id"], "rebuild": True, "apps": apps})
 
             elif u.path == "/api/mc/clear":
