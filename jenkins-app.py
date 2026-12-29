@@ -42,7 +42,7 @@ if not JENKINS_TOKEN:
         pass
 FOLDER = ("沙钢集团", "沙钢8.0")
 PORT = int(os.environ.get("JENKINS_TOOL_PORT") or 8765)
-VERSION = "2026.12.29.1"     # 每次改动递增(日期.当日序号), 界面/日志/接口同时展示, 便于核对同事是否最新版
+VERSION = "2026.12.29.2"     # 每次改动递增(日期.当日序号), 界面/日志/接口同时展示, 便于核对同事是否最新版
 CACHE_TTL = 6 * 3600
 # ========================================
 
@@ -147,6 +147,72 @@ def log_rotate():
         pass
 
 
+# ---- aTrust 内网隧道休眠自动敲醒 (2026-12-29) ----
+# 隧道闲置后会休眠, 直连内网被 RESET; 浏览器打开内网页面(或任意 HTTP 请求)即可唤醒。
+# mc-agent.mjs 的 gotoWithWake 只覆盖 MC 自动化, 这里覆盖主程序自身(Jenkins/KCS/启动/心跳)。
+VPN_STATE = {"ok": True, "msg": "", "ts": 0.0, "wakes": 0}
+_WAKE_LOCK = threading.Lock()
+_WAKE_TS = 0.0
+_WAKE_TARGETS = (JENKINS_URL + "/", "http://10.99.1.187/console/login", "http://10.88.7.151:8090/mc/")
+
+
+def _tunnel_probe(url=None, timeout=3):
+    """只读 GET 敲一下内网入口。HTTP 4xx/5xx 说明隧道通了(只是权限问题), 算成功。"""
+    try:
+        req = urllib.request.Request(url or _WAKE_TARGETS[0],
+                                     headers={"User-Agent": "Mozilla/5.0 (jenkins-tool)"})
+        with OPENER.open(req, timeout=timeout) as resp:
+            resp.read(256)
+        return True
+    except urllib.error.HTTPError:
+        return True
+    except Exception:
+        return False
+
+
+def wake_tunnel(reason="", force=False):
+    """自动敲醒内网隧道: 最多 4 次、每次间隔 3 秒; 仍不通则标记 VPN_STATE 提示用户检查 VPN。"""
+    global _WAKE_TS
+    with _WAKE_LOCK:
+        now = time.time()
+        if not force and now - _WAKE_TS < 20:
+            return VPN_STATE["ok"]
+        _WAKE_TS = now
+        if _tunnel_probe():
+            if not VPN_STATE["ok"]:
+                jlog("wake", "内网连接已恢复", reason=reason)
+            VPN_STATE.update(ok=True, msg="", ts=now)
+            return True
+        jlog("wake", f"内网隧道疑似休眠({reason or '连接失败'}), 自动敲醒中…")
+        for i in range(1, 4):
+            time.sleep(3)
+            if _tunnel_probe(_WAKE_TARGETS[i % len(_WAKE_TARGETS)]):
+                VPN_STATE.update(ok=True, msg="", ts=time.time(),
+                                 wakes=VPN_STATE["wakes"] + 1)
+                jlog("wake", f"内网隧道已自动唤醒(第 {i} 次重试)", reason=reason)
+                return True
+        VPN_STATE.update(ok=False,
+                         msg="内网连接异常：自动敲醒失败，请检查 VPN（aTrust）是否已连接，连上后点「重试」",
+                         ts=time.time())
+        jlog("error", "内网隧道自动唤醒失败, 请检查 VPN(aTrust) 连接", reason=reason)
+        return False
+
+
+def _tunnel_loop():
+    """后台每 2 分钟探测内网; 掉线时自动敲醒, 已确认断开时只轻量探测避免刷屏。"""
+    while True:
+        time.sleep(120)
+        try:
+            if VPN_STATE["ok"]:
+                if not _tunnel_probe():
+                    wake_tunnel(reason="定时心跳")
+            elif _tunnel_probe():
+                VPN_STATE.update(ok=True, msg="", ts=time.time())
+                jlog("wake", "内网连接已恢复(定时心跳)")
+        except Exception:
+            pass
+
+
 def log_files():
     """日志文件清单(新的在前), 供页面/接口展示与打包。"""
     out = []
@@ -191,6 +257,7 @@ def _retry_call(fn, url, timeout, retries=2, backoff=3):
             if isinstance(e, urllib.error.HTTPError):
                 raise
             last = e
+            wake_tunnel(reason="Jenkins请求失败: " + type(e).__name__)
             if attempt < retries:
                 time.sleep(backoff)
     raise last
@@ -1430,6 +1497,7 @@ def _kcs_open(op, req, timeout=20, retries=2, backoff=2):
             if isinstance(e, urllib.error.HTTPError):
                 raise
             last = e
+            wake_tunnel(reason="容器平台请求失败: " + type(e).__name__)
             if attempt < retries:
                 time.sleep(backoff)
     raise last
@@ -4672,6 +4740,12 @@ header .ver{background:rgba(148,163,184,.14);color:#cbd5e1;border:1px solid rgba
   font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 header .ver:hover{background:rgba(148,163,184,.24)}
 header .ver.new{background:rgba(251,191,36,.16);color:#fcd34d;border-color:rgba(251,191,36,.45)}
+.vpnbar{background:#7f1d1d;color:#fee2e2;border-bottom:1px solid #ef4444;padding:10px 24px;
+  display:flex;align-items:center;gap:12px;font-size:13px;flex-wrap:wrap}
+.vpnbar b{color:#fff}
+.vpnbar button{background:rgba(255,255,255,.16);color:#fff;border:1px solid rgba(255,255,255,.4);
+  border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer;font-family:inherit}
+.vpnbar button:hover{background:rgba(255,255,255,.28)}
 .wrap{max-width:1040px;margin:24px auto;padding:0 16px;display:grid;grid-template-columns:250px 1fr;gap:16px}
 @media(max-width:720px){.wrap{grid-template-columns:1fr}}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
@@ -4973,6 +5047,11 @@ button.go.stop{background:#dc2626}
   <button class="mini-btn" id="notifybtn" onclick="notifyToggle()" style="margin-left:8px"></button>
   <button class="mini-btn" onclick="logOpen()" style="margin-left:6px" title="查看最近运行日志，或打包下载发给别人分析">📜 日志</button>
 </header>
+<div id="vpnbar" class="vpnbar" style="display:none">
+  <b>⚠️ <span id="vpnmsg">内网连接异常，自动敲醒失败，请检查 VPN（aTrust）连接</span></b>
+  <button onclick="vpnRetry()">↻ 立即重试</button>
+  <span style="color:#fecaca">连上 VPN 后工具会自动恢复，无需手动打开内网网页</span>
+</div>
 <div id="logmodal" class="logmodal" style="display:none">
   <div class="logbox">
     <div class="loghd">
@@ -5290,7 +5369,31 @@ function saveAs(url,fname){ // 触发浏览器保存
   document.body.appendChild(a);a.click();
   setTimeout(()=>a.remove(),1500);
 }
-let VER='',WHOAMI='';
+let VER='',WHOAMI='',VPNFAILS=0;
+function browserKnock(){
+  // 浏览器侧打一下内网入口, 复现"打开网页唤醒"效果(不读响应, 仅触发 aTrust 隧道重建)
+  ['http://10.88.7.146:5432/','http://10.88.7.151:8090/mc/'].forEach(u=>{
+    try{const im=new Image();im.referrerPolicy='no-referrer';im.src=u+'?knock='+Date.now();}catch(e){}
+  });
+}
+async function vpnRetry(){
+  const el=$('vpnmsg');if(el)el.textContent='正在敲醒内网隧道…';
+  try{await api('/api/tunnel',{method:'POST'});}catch(e){}
+  browserKnock();
+  setTimeout(checkTunnel,3500);
+}
+async function checkTunnel(){
+  try{
+    const d=await api('/api/tunnel');
+    if(!d||!d.ok)return;
+    const bar=$('vpnbar');if(!bar)return;
+    if(d.vpn&&!d.vpn.ok){
+      bar.style.display='flex';
+      const el=$('vpnmsg');if(el)el.textContent=d.vpn.msg||'内网连接异常，请检查 VPN（aTrust）连接';
+      if(VPNFAILS<2){VPNFAILS++;browserKnock();}
+    }else{bar.style.display='none';VPNFAILS=0;}
+  }catch(e){}
+}
 function verCopy(){
   const el=$('ver');if(!el||!VER)return;
   const info='v'+VER+(WHOAMI?(' · '+WHOAMI):'');
@@ -5340,6 +5443,7 @@ async function init(){
     restoreSel();
   }catch(e){
     $('clouds').innerHTML=`<div class="cloud" onclick="init()">⚠️ 加载失败(${e}) — 点击重试</div>`;
+    browserKnock();checkTunnel();   // 内网隧道休眠时立刻敲醒, 敲不醒则提示检查 VPN
   }
   // 自动升级MC 开关 + 目标环境多选(存服务端, 关掉浏览器也生效); 开关与环境勾选完全联动
   try{
@@ -7776,7 +7880,7 @@ async function kcsSchedCancel(id){
 (function(){try{const _p=(localStorage.getItem('sched_pkg')||'').trim();if(/^\d{1,2}:\d{2}$/.test(_p)&&$('schPkg'))$('schPkg').value=_p;
   const _u=(localStorage.getItem('sched_up')||'').trim();if(/^\d{1,2}:\d{2}$/.test(_u)&&$('schUp'))$('schUp').value=_u;
   schedSyncGo();}catch(e){}})();
-init();applyPanelFold();loadTasks();loadMc();kcsInit();kcsSchedLoad();setInterval(loadTasks,3000);setInterval(loadMc,3000);
+init();applyPanelFold();loadTasks();loadMc();kcsInit();kcsSchedLoad();setInterval(loadTasks,3000);setInterval(loadMc,3000);setInterval(checkTunnel,10000);
 </script>
 </body>
 </html>"""
@@ -7829,6 +7933,9 @@ class Handler(BaseHTTPRequestHandler):
             elif u.path == "/api/whoami":
                 # 当前工具所在电脑的用户名/计算机名 + 版本号(页面 header 与日志追责/版本核对用)
                 self._json({"ok": True, "user": LOCAL_USER, "host": LOCAL_HOST, "version": VERSION})
+            elif u.path == "/api/tunnel":
+                # 内网 VPN/aTrust 隧道状态; 页面据此提示"请检查 VPN 连接"
+                self._json({"ok": True, "vpn": dict(VPN_STATE), "version": VERSION})
             elif u.path == "/api/jobs":
                 self._json({"ok": True, "jobs": fetch_all_jobs()})
             elif u.path == "/api/tasks":
@@ -7999,7 +8106,11 @@ class Handler(BaseHTTPRequestHandler):
             # 状态变更类接口留痕(含请求体, 密码字段打码); GET 轮询不记, 避免刷屏
             jlog("http", f"POST {u.path}", body=raw.decode("utf-8", "replace")[:3000])
 
-            if u.path == "/api/sched":
+            if u.path == "/api/tunnel":
+                # 手动立即敲醒内网隧道(页面「↻ 立即重试」)
+                self._json({"ok": True, "wake": wake_tunnel(reason="手动重试", force=True), "vpn": dict(VPN_STATE)})
+
+            elif u.path == "/api/sched":
                 # 新建预约: kind=build(普通构建) / batch(批量一条龙); at="HH:MM"(今天没到就今天, 已过就明天)
                 kind = str(body.get("kind") or "build")
                 at, label = sched_epoch(body.get("at"))
@@ -8704,8 +8815,15 @@ if __name__ == "__main__":
             j = fetch_all_jobs()
             jlog("start", f"云与应用列表就绪: {len(j)} 个云")
         except Exception as e:
-            jlog("error", f"启动预热应用列表失败(服务仍启动, 网络恢复后点刷新即可): {str(e)[:300]}")
+            # 内网隧道可能刚休眠: 敲醒后再试一次
+            wake_tunnel(reason="启动预热失败")
+            try:
+                j = fetch_all_jobs()
+                jlog("start", f"敲醒后云与应用列表就绪: {len(j)} 个云")
+            except Exception as e2:
+                jlog("error", f"启动预热应用列表失败(服务仍启动, 请检查VPN后刷新): {str(e2)[:300]}")
     threading.Thread(target=_warmup_jobs, daemon=True).start()
+    threading.Thread(target=_tunnel_loop, daemon=True).start()
 
     # 载入历史任务存档, 并接续跟踪仍在排队/构建中的任务
     hist = load_tasks()
