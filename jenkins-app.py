@@ -42,6 +42,7 @@ if not JENKINS_TOKEN:
         pass
 FOLDER = ("沙钢集团", "沙钢8.0")
 PORT = int(os.environ.get("JENKINS_TOOL_PORT") or 8765)
+VERSION = "2026.12.29.1"     # 每次改动递增(日期.当日序号), 界面/日志/接口同时展示, 便于核对同事是否最新版
 CACHE_TTL = 6 * 3600
 # ========================================
 
@@ -4666,6 +4667,11 @@ header .whoami{background:rgba(56,189,248,.12);color:#7dd3fc;border:1px solid rg
   border-radius:8px;padding:5px 10px;font-size:12px;white-space:nowrap;cursor:default;max-width:280px;
   overflow:hidden;text-overflow:ellipsis}
 header .whoami b{color:#e0f2fe;font-weight:600}
+header .ver{background:rgba(148,163,184,.14);color:#cbd5e1;border:1px solid rgba(148,163,184,.28);
+  border-radius:8px;padding:4px 9px;font-size:11px;font-weight:600;white-space:nowrap;cursor:pointer;
+  font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+header .ver:hover{background:rgba(148,163,184,.24)}
+header .ver.new{background:rgba(251,191,36,.16);color:#fcd34d;border-color:rgba(251,191,36,.45)}
 .wrap{max-width:1040px;margin:24px auto;padding:0 16px;display:grid;grid-template-columns:250px 1fr;gap:16px}
 @media(max-width:720px){.wrap{grid-template-columns:1fr}}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
@@ -4956,6 +4962,7 @@ button.go.stop{background:#dc2626}
 <body>
 <header>
   <h1>🏭 补丁一条龙</h1>
+  <span class="ver" id="ver" title="当前工具版本号，点击复制版本信息发给管理员核对是否最新版">v…</span>
   <span class="sub">选云 → 选应用 → 每个应用独立构建 · 可随时单独取消</span>
   <span class="whoami" id="whoami" title="当前工具所在电脑（用户名@计算机名），日志里也按这个记录，方便追责">🖥 <b>…</b></span>
   <select id="themesel" class="hsel" onchange="themeSet(this.value)" title="外观：深色 / 浅色 / 跟随系统">
@@ -5283,12 +5290,46 @@ function saveAs(url,fname){ // 触发浏览器保存
   document.body.appendChild(a);a.click();
   setTimeout(()=>a.remove(),1500);
 }
+let VER='',WHOAMI='';
+function verCopy(){
+  const el=$('ver');if(!el||!VER)return;
+  const info='v'+VER+(WHOAMI?(' · '+WHOAMI):'');
+  const done=()=>{const old=el.textContent;el.textContent='✓ 已复制';setTimeout(()=>{el.textContent=old;},1500);};
+  if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(info).then(done).catch(()=>{});}
+  else{const ta=document.createElement('textarea');ta.value=info;document.body.appendChild(ta);ta.select();
+    try{document.execCommand('copy');done();}catch(e){}ta.remove();}
+}
+function cmpVer(a,b){
+  const x=String(a).split('.').map(Number),y=String(b).split('.').map(Number);
+  for(let i=0;i<Math.max(x.length,y.length);i++){const p=x[i]||0,q=y[i]||0;if(p!==q)return p>q?1:-1;}
+  return 0;
+}
+async function checkVersion(){
+  // 静默比对 GitHub 上的最新版本: 无外网/超时一律忽略, 不影响工具任何功能
+  try{
+    const c=new AbortController();const t=setTimeout(()=>c.abort(),4000);
+    const r=await fetch('https://raw.githubusercontent.com/Acensen/jenkins-tool/main/version.txt',{signal:c.signal,cache:'no-store'});
+    clearTimeout(t);
+    if(!r.ok)return;
+    const remote=(await r.text()).trim();
+    if(!remote||cmpVer(remote,VER)<=0)return;
+    const el=$('ver');if(!el)return;
+    el.classList.add('new');el.title='GitHub 最新版 '+remote+'，当前 '+VER+'，请更新 jenkins-app.py';
+    el.textContent='v'+VER+' · 有新版';
+  }catch(e){}
+}
 async function init(){
-  api('/api/whoami').then(d=>{   // 顶部显示当前电脑的用户名@计算机名(与日志里记录的同一份, 方便追责)
+  api('/api/whoami').then(d=>{   // 顶部显示当前电脑的用户名@计算机名 + 版本号(与日志里记录的同一份)
     if(!d||!d.ok)return;
     const el=$('whoami');if(!el)return;
     el.innerHTML='🖥 <b>'+esc(d.user)+'@'+esc(d.host)+'</b>';
     el.title='当前工具所在电脑：'+d.user+'@'+d.host+'（每条运行日志都按这个记录）';
+    WHOAMI=d.user+'@'+d.host;
+    VER=d.version||'';
+    const ve=$('ver');
+    if(ve){ve.textContent='v'+(VER||'?');ve.onclick=verCopy;
+      ve.title='当前工具版本 '+VER+'（'+WHOAMI+'），点击复制版本信息发给管理员核对是否最新版';}
+    checkVersion();
   }).catch(()=>{});
   try{
     const d=await api('/api/jobs');
@@ -7786,8 +7827,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(body)
             elif u.path == "/api/whoami":
-                # 当前工具所在电脑的用户名/计算机名(页面 header 与日志追责用)
-                self._json({"ok": True, "user": LOCAL_USER, "host": LOCAL_HOST})
+                # 当前工具所在电脑的用户名/计算机名 + 版本号(页面 header 与日志追责/版本核对用)
+                self._json({"ok": True, "user": LOCAL_USER, "host": LOCAL_HOST, "version": VERSION})
             elif u.path == "/api/jobs":
                 self._json({"ok": True, "jobs": fetch_all_jobs()})
             elif u.path == "/api/tasks":
@@ -8654,7 +8695,7 @@ if __name__ == "__main__":
         raise SystemExit(0)
 
     log_rotate()
-    jlog("start", "服务启动", port=PORT, pid=os.getpid(), py=sys.version.split()[0],
+    jlog("start", "服务启动", version=VERSION, port=PORT, pid=os.getpid(), py=sys.version.split()[0],
          platform=sys.platform, cwd=HERE, log_dir=LOG_DIR, build_retry=BUILD_RETRY)
     # 预热应用列表放后台线程: Jenkins 暂时不可达也不能阻塞 HTTP 服务开始监听
     # (2026-12-29 同事电脑起不来: 前台 fetch_all_jobs 超时/崩溃, 端口始终没起来)
