@@ -222,13 +222,27 @@ def folder_api(path=""):
 
 
 def fetch_all_jobs(force=False):
-    if not force and os.path.exists(CACHE_FILE):
-        if time.time() - os.path.getmtime(CACHE_FILE) < CACHE_TTL:
-            try:
-                return json.load(open(CACHE_FILE, encoding="utf-8"))
-            except Exception:
-                pass   # 旧缓存可能是 GBK 写的, 读不动就重新拉取并覆盖
-    jobs = http_get_json(folder_api("/api/json?tree=jobs%5Bname%5D"))["jobs"]
+    # 先读已有缓存(哪怕过期): Jenkins 暂时不可达时用它兜底, 不能让启动阶段直接崩掉
+    # (2026-12-29 同事电脑: 打包带过去的 .jobs_cache.json 超过 6 小时 TTL,
+    #  启动去连 Jenkins 失败 → 顶层无捕获 → 进程退出, HTTP 端口根本没监听)
+    cache = None
+    if os.path.exists(CACHE_FILE):
+        try:
+            cached = json.load(open(CACHE_FILE, encoding="utf-8"))
+            if isinstance(cached, list) and cached:
+                cache = cached
+        except Exception:
+            pass   # 旧缓存可能是 GBK 写的, 读不动就重新拉取并覆盖
+    if not force and cache is not None and time.time() - os.path.getmtime(CACHE_FILE) < CACHE_TTL:
+        return cache
+    try:
+        jobs = http_get_json(folder_api("/api/json?tree=jobs%5Bname%5D"), timeout=8)["jobs"]
+    except Exception as e:
+        if cache is not None:
+            jlog("error", f"拉取Jenkins应用列表失败, 已用本地缓存兜底({len(cache)}个云): {str(e)[:200]}")
+            return cache
+        jlog("error", f"拉取Jenkins应用列表失败(且无本地缓存): {str(e)[:200]}")
+        raise
     result = []
     for j in jobs:
         raw = j["name"]
@@ -236,7 +250,7 @@ def fetch_all_jobs(force=False):
         cloud = m.group(1) if m else raw
         apps, cnname = [], cloud
         try:
-            xml = http_get(folder_api(f"/job/{urllib.parse.quote(raw, safe='')}/config.xml"))
+            xml = http_get(folder_api(f"/job/{urllib.parse.quote(raw, safe='')}/config.xml"), timeout=6)
             im = re.search(r"<name>APPNAMES</name>.*?<value>(.*?)</value>", xml, re.S)
             if im:
                 apps = [a.strip() for a in im.group(1).split(",") if a.strip()]
@@ -8642,8 +8656,15 @@ if __name__ == "__main__":
     log_rotate()
     jlog("start", "服务启动", port=PORT, pid=os.getpid(), py=sys.version.split()[0],
          platform=sys.platform, cwd=HERE, log_dir=LOG_DIR, build_retry=BUILD_RETRY)
-    jobs = fetch_all_jobs()
-    jlog("start", f"云与应用列表就绪: {len(jobs)} 个云")
+    # 预热应用列表放后台线程: Jenkins 暂时不可达也不能阻塞 HTTP 服务开始监听
+    # (2026-12-29 同事电脑起不来: 前台 fetch_all_jobs 超时/崩溃, 端口始终没起来)
+    def _warmup_jobs():
+        try:
+            j = fetch_all_jobs()
+            jlog("start", f"云与应用列表就绪: {len(j)} 个云")
+        except Exception as e:
+            jlog("error", f"启动预热应用列表失败(服务仍启动, 网络恢复后点刷新即可): {str(e)[:300]}")
+    threading.Thread(target=_warmup_jobs, daemon=True).start()
 
     # 载入历史任务存档, 并接续跟踪仍在排队/构建中的任务
     hist = load_tasks()
@@ -8666,19 +8687,23 @@ if __name__ == "__main__":
         threading.Thread(target=resume_task, args=(t,), daemon=True).start()
 
     # 兜底: 构建成功但自动升级MC还没触发(工具重启恰好卡在完成瞬间), 15 分钟内的新任务补触发
+    # 配置损坏时不能让补触发把整个服务带崩, 记日志后跳过
     _retrig = []
-    if auto_mc_on():
-        _now = time.time()
-        for t in hist:
-            if (t.get("state") == "success" and t.get("fname") and t.get("build")
-                    and not t.get("automc_done") and _now - t.get("created", 0) < 900):
-                envs = auto_mc_envs()
-                names = "、".join(MC_ENVS[e]["name"] for e in envs)
-                _upd(t, automc_done=True, mcauto=True, mc_state="queued",
-                     msg=f"🔁 自动升级MC已排队(重启补触发) → {names}")
-                _retrig.append(t["id"])
-                print(f"补触发自动升级MC: {t['id']} #{t['build']} → {names}")
-                threading.Thread(target=_auto_mc_run, args=(t, list(envs)), daemon=True).start()
+    try:
+        if auto_mc_on():
+            _now = time.time()
+            for t in hist:
+                if (t.get("state") == "success" and t.get("fname") and t.get("build")
+                        and not t.get("automc_done") and _now - t.get("created", 0) < 900):
+                    envs = auto_mc_envs()
+                    names = "、".join(MC_ENVS[e]["name"] for e in envs)
+                    _upd(t, automc_done=True, mcauto=True, mc_state="queued",
+                         msg=f"🔁 自动升级MC已排队(重启补触发) → {names}")
+                    _retrig.append(t["id"])
+                    print(f"补触发自动升级MC: {t['id']} #{t['build']} → {names}")
+                    threading.Thread(target=_auto_mc_run, args=(t, list(envs)), daemon=True).start()
+    except Exception as e:
+        jlog("error", f"启动补触发自动升级MC失败(不影响服务启动): {str(e)[:300]}")
 
     # 兜底: 重启后不可能还有"进行中"的 MC 升级(子进程已被杀), 清理构建行上残留的 MC 状态
     for t in hist:
