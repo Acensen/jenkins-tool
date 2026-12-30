@@ -1,4 +1,6 @@
 # 本地凭据(绝不入库)
+# 注意: 仓库内已 git add -f 强制入库 6 个「空配置文件」作占位模板;
+# 填入真实 Token/密码后, 这些文件会显示为 modified —— 提交前务必确认不含任何凭据, 不要 git add . 直接推送!
 .jenkins_token
 .mc_pwd.json
 .kcs_config.json
