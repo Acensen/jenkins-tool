@@ -42,7 +42,7 @@ if not JENKINS_TOKEN:
         pass
 FOLDER = ("沙钢集团", "沙钢8.0")
 PORT = int(os.environ.get("JENKINS_TOOL_PORT") or 8765)
-VERSION = "2026.12.30.1"     # 每次改动递增(日期.当日序号), 界面/日志/接口同时展示, 便于核对同事是否最新版
+VERSION = "2026.12.31.1"     # 每次改动递增(日期.当日序号), 界面/日志/接口同时展示, 便于核对同事是否最新版
 CACHE_TTL = 6 * 3600
 # ========================================
 
@@ -1273,6 +1273,16 @@ def mc_node_env(allow_prod=False):
     return env
 
 
+def mc_deps_hint():
+    """MC 自动化依赖检查: 缺 playwright-core 时返回可操作的中文提示,
+    避免同事看到一整段 Node ERR_MODULE_NOT_FOUND 堆栈而不知所措 (2026-12-31)。"""
+    if os.path.exists(os.path.join(MC_DIR, "node_modules", "playwright-core", "package.json")):
+        return ""
+    return ("MC 自动化依赖未安装(playwright-core)：请双击 mc/install-deps.bat(Windows) 或 "
+            "mc/install-deps.command(macOS)，或在 mc 目录执行 npm install；"
+            "无外网可让管理员发 node_modules 压缩包解压到 mc/node_modules/，装完点「↻ 重读」")
+
+
 def mc_query_datacenters(env_key, cloud):
     """同步调 node mc-agent.mjs --listdc 查询该环境的数据中心列表(约30-60秒)。
     返回 dict: {multi, dcs:[{name,code}], selected:[...]}"""
@@ -1283,6 +1293,9 @@ def mc_query_datacenters(env_key, cloud):
     agent = os.path.join(MC_DIR, "mc-agent.mjs")
     if not node or not os.path.exists(agent):
         return {"ok": False, "error": "缺少 Node.js 或 mc/mc-agent.mjs"}
+    hint = mc_deps_hint()
+    if hint:
+        return {"ok": False, "error": hint}
     cmd = [node, agent, "--listdc", "--cloud", cloud or "钢铁云",
            "--url", cfg["url"], "--user", mc_user_get(env_key), "--pwd", mc_pwd_get(env_key),
            "--pwdmax", str(MC_PWD_TRY)]
@@ -2653,6 +2666,10 @@ def mc_worker(mt, tj, mode):
         agent = os.path.join(MC_DIR, "mc-agent.mjs")
         if not os.path.exists(agent):
             _mc_upd(mt, state="error", msg="缺少 mc/mc-agent.mjs 自动化脚本")
+            return
+        hint = mc_deps_hint()
+        if hint:
+            _mc_upd(mt, state="error", msg=hint)
             return
         base_cmd = [node, agent, "--patch", local,
                     "--cloud", tj.get("cloud") or "",
@@ -8808,6 +8825,9 @@ if __name__ == "__main__":
     log_rotate()
     jlog("start", "服务启动", version=VERSION, port=PORT, pid=os.getpid(), py=sys.version.split()[0],
          platform=sys.platform, cwd=HERE, log_dir=LOG_DIR, build_retry=BUILD_RETRY)
+    _dep_hint = mc_deps_hint()
+    if _dep_hint:
+        jlog("error", "MC 自动化依赖检查: " + _dep_hint)
     # 预热应用列表放后台线程: Jenkins 暂时不可达也不能阻塞 HTTP 服务开始监听
     # (2026-12-29 同事电脑起不来: 前台 fetch_all_jobs 超时/崩溃, 端口始终没起来)
     def _warmup_jobs():

@@ -8,7 +8,10 @@
 
 ## 快速开始
 
-1. 需要 Python 3（无需额外 pip 包）；MC 升级还需要 Node.js 并在 `mc/` 下执行一次 `npm install`（安装 `playwright-core`）。
+1. 需要 Python 3（无需额外 pip 包）；**MC 升级和读取数据中心还需要 Node.js 与 `playwright-core`**：
+   - Windows 双击 `mc/install-deps.bat`，macOS 双击 `mc/install-deps.command`（自动执行 `npm install`）；
+   - 或手动在 `mc/` 目录执行 `npm install`；
+   - 无外网时，可向管理员索取 `node_modules` 压缩包，解压到 `mc/` 下，使路径为 `mc/node_modules/playwright-core/`。
 2. 双击启动脚本：
    - macOS：`start-mac.command`（重启 `restart-mac.command`，停止 `stop-mac.command`）
    - Windows：`start-windows.bat`（重启 `restart-windows.bat`，停止 `stop-windows.bat`）
@@ -63,3 +66,8 @@ git pull
 - 生产升级 / 部署 / 重启仅允许 `11:45-13:00`、`21:00-22:00`；构建与打包不受时段限制。
 - 含生产的操作需要前端二次确认；生产目标数据中心按实际清单校验，防止串环境。
 - 生产服务重启总开关 `PROD_SVC_RESTART` 置 `False` 可一键恢复「生产永不重启」。
+
+## 常见问题
+
+**Q：点「重读数据中心」报错 `ERR_MODULE_NOT_FOUND: Cannot find package 'playwright-core'`？**
+A：这是 `mc/node_modules` 未安装（Git 仓库不包含依赖）。双击 `mc/install-deps.bat`（Windows）或 `mc/install-deps.command`（macOS）即可自动安装，装完点「↻ 重读」；如机器无外网，让管理员把 `node_modules` 压缩包解压到 `mc/` 下也可。工具 v2026.12.31.1 起会直接给出这条中文提示，不再显示冗长的 Node 堆栈。
